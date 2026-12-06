@@ -554,6 +554,10 @@ footer{background:#e8f0f1;color:#63777d;border-top:1px solid #dce5e7}footer stro
 .btn-remind{background:#e7f2f7;color:#25597a;border:1px solid #b7d5e4}
 .btn-remind:hover{background:#d5e8f2}
 .pa-mail{font-size:.72rem;color:#315f71;text-decoration:underline;word-break:break-all}
+.pa-journal{background:#f6f9f8;border:1px solid #d6e4e2;border-radius:6px;padding:8px 12px;max-height:160px;overflow:auto;font-size:.8rem;line-height:1.55}
+.pa-preuve{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#f6f9f8;border:1px solid #d6e4e2;border-radius:6px;padding:6px 10px;margin:4px 0;font-size:.82rem}
+.pa-pub-banner{background:#e8f2f5;border-left:4px solid #1f4e5f;padding:10px 12px;margin:10px 0;border-radius:4px;font-size:.85rem}
+.pa-pub-ok{background:#e7f4ec;border:1px solid #9ed4b4;color:#1e5c3a;padding:10px 12px;border-radius:6px;margin:10px 0;font-weight:600}
 
 /* ================= COTATION EvRP (Rb = F × G ; Rr = Rb × Maîtrise) ================= */
 .risk-nc{background:#e8eeee;color:#5b6b70}
@@ -1153,6 +1157,7 @@ footer{background:#e8f0f1;color:#63777d;border-top:1px solid #dce5e7}footer stro
     </select>
     <label>Responsable :</label><select id="actFilterResp" onchange="renderActions()"><option value="">Tous</option></select>
     <label>Recherche :</label><input type="text" id="actSearch" placeholder="Mot-clé…" oninput="renderActions()">
+    <label style="font-weight:600;display:none" id="actMineLabel"><input type="checkbox" id="actFilterMine" onchange="renderActions()"> 👤 Mes actions</label>
   </div>
 
   <!-- Vue Kanban (glisser-déposer) -->
@@ -1904,7 +1909,7 @@ function sbTouch(key, val){
   const ck = sbCloudKey(key);
   clearTimeout(sbTimers[ck]);
   sbPending[ck] = { key, val };
-  sbTimers[ck] = setTimeout(() => { delete sbPending[ck]; sbPush(key, val, ck); }, 700);
+  sbTimers[ck] = setTimeout(() => { sbPush(key, val, ck).then(() => { delete sbPending[ck]; }).catch(() => { delete sbPending[ck]; }); }, 700);
 }
 async function sbPush(key, val, ck){
   try{
@@ -1939,6 +1944,7 @@ async function sbPull(){
   const firstRun = !(rows || []).length && isAdmin();  /* première mise en ligne : l'admin migre ses données locales */
   SB_KEYS.forEach(k => {
     const ck = sbCloudKey(k);
+    if(sbPending[ck]) return; /* donnée locale modifiée non encore poussée : un pull ne doit jamais l'écraser */
     if(have[ck]){ localStorage.setItem(k, JSON.stringify(have[ck].data)); sbLastSync[ck] = have[ck].updated_at; }
     /* plan d'action / évaluations du client absents → listes vides (jamais les données d'un autre compte) */
     else if((k === LS.actions || k === LS.evaluations) && getSession() && getSession().role === 'user'){ localStorage.setItem(k, '[]'); }
@@ -2011,25 +2017,35 @@ async function sbAdminCall(action, payload, endpoint){
    une seule fois, jamais stocké) : le serveur lit alors le bon plan et l'e-mail part au
    responsable avec l'identité du client. Hors prestation : jeton de session normal. */
 async function sbNotifyAction(num, kind){
+  /* e-mail au responsable via verio-action : inclut le bouton « Accéder à l'action »
+     (lien secret propre à l'action) ; repli sur verio-mail (e-mail sans bouton) en cas d'échec. */
+  const call = async (ep, act, tok) => {
+    try{
+      const h = { apikey:SB_ANON, 'Content-Type':'application/json' };
+      if(tok) h['Authorization'] = 'Bearer ' + tok;
+      const r = await fetch(SB_URL + '/functions/v1/' + ep, { method:'POST', headers:h, body: JSON.stringify({ action: act, num: num, kind: kind }) });
+      const j = await r.json().catch(() => ({}));
+      return (r.ok && !j.error) ? j : { error: (j && j.error) || ('Erreur ' + r.status) };
+    }catch(e){ return { error: 'Serveur injoignable.' }; }
+  };
   const imp = sessionStorage.getItem('sst_impersonation');
   const s = getSession();
   if(imp && s && s.role === 'user' && s.clientId){
     const c = getClientById(s.clientId); const u = c && (c.users || [])[0];
     if(!u || !u.login) return { error: 'Utilisateur du client introuvable — envoi impossible depuis la prestation.' };
-    /* e-mail d'authentification = e-mail de contact fourni à la création du client, sinon
-       l'identifiant dérivé — même règle que create_user (saveClient). */
     const mailAuth = (u.email && String(u.email).trim()) || (u.login + '@client.verio.app');
     try{
       const r = await fetch(SB_URL + '/auth/v1/token?grant_type=password', { method:'POST', headers:{ apikey:SB_ANON, 'Content-Type':'application/json' }, body: JSON.stringify({ email: mailAuth, password: u.mdp }) });
       if(!r.ok) return { error: 'Authentification du compte client impossible (mot de passe modifié ?).' };
       const tok = (await r.json()).access_token;
-      const res = await fetch(SB_URL + '/functions/v1/verio-mail', { method:'POST', headers:{ apikey:SB_ANON, 'Authorization':'Bearer ' + tok, 'Content-Type':'application/json' }, body: JSON.stringify({ action:'notify_action', num: num, kind: kind }) });
-      const j = await res.json().catch(() => ({}));
-      if(!res.ok) return { error: j.error || ('Erreur ' + res.status) };
-      return j;
+      let res = await call('verio-action', 'notify', tok);
+      if(res && res.error) res = await call('verio-mail', 'notify_action', tok);
+      return res;
     }catch(e){ return { error: 'Serveur injoignable.' }; }
   }
-  return sbAdminCall('notify_action', { num: num, kind: kind }, 'verio-mail');
+  let res = await sbAdminCall('notify', { num: num, kind: kind }, 'verio-action');
+  if(res && res.error) res = await sbAdminCall('notify_action', { num: num, kind: kind }, 'verio-mail');
+  return res;
 }
 
 
@@ -2141,6 +2157,7 @@ async function login(){
     applySession();
     renderAll();
     $('loginOverlay').classList.remove('open');
+    paCheckDeep(); /* lien « Accéder à l'action » d'un responsable UTILISATEUR : ouvrir son action après connexion */
     toast(isAdmin() ? "\u{1F6E1} Session administrateur ouverte \u2601 données centralisées" : "\u{1F464} Bienvenue, " + getSession().nom + " \u2014 vous accédez à la plateforme de votre client");
     sbPoll();
     return;
@@ -2547,8 +2564,15 @@ function checkActionRelances(){
 }
 
 /* ---------- 4. Navigation par onglets ---------- */
+let paLastPull = 0;
 function switchTab(name){
   if(!can(name) && !isAdmin()) return; // module non souscrit (l'admin accède aussi au tableau de bord d'un client)
+  /* module PA : ressynchroniser le plan (max 1x/60 s) pour voir les mises à jour faites
+     par les responsables depuis l'e-mail (statut, commentaires, preuves) */
+  if(name === 'actions' && SB_ON && sbReady && (Date.now() - paLastPull > 60000)){
+    paLastPull = Date.now();
+    sbPull().then(() => renderActions()).catch(() => {});
+  }
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.module===name));
   document.querySelectorAll('.module').forEach(m => m.classList.toggle('active', m.id==='module-'+name));
   renderAll();
@@ -3604,7 +3628,8 @@ function importEvalAnswers(ctxId, rows){
         resp: (kActR ? String(r[kActR] ?? '').trim() : '') || 'À définir', respEmail: kActM ? String(r[kActM] ?? '').trim() : '',
         opened: todayISO(), deadline: parseIsoDate(kActD ? r[kActD] : ''), relanceJours: 7, priority: 'Haute', progress: 0,
         status: 'À faire', comment: 'Créée depuis la checklist réalisée offline (' + target.id + ' — ' + item.texteNum + ')',
-        linkEval: target.id, linkItem: i });
+        linkEval: target.id, linkItem: i, token: genToken(),
+        createdBy: (getSession() ? { login: getSession().login, nom: getSession().nom } : null), preuves: [], journal: [] });
       actsCreated++;
     }
   });
@@ -3681,6 +3706,11 @@ function renderActions(){
   const resps = [...new Set(actions.map(a=>a.resp))].sort();
   const respSel = $('actFilterResp'); const curResp = respSel.value;
   respSel.innerHTML = '<option value="">Tous</option>' + resps.map(r=>`<option ${r===curResp?'selected':''}>${esc(r)}</option>`).join('');
+  /* filtre « Mes actions » : visible pour les utilisateurs clients dont l'e-mail est renseigné */
+  const mineWrap = $('actMineLabel');
+  const cuMe = (getSession() && getSession().role === 'user') ? currentUser() : null;
+  if(mineWrap){ const hasMail = !!(cuMe && cuMe.user && cuMe.user.email);
+    mineWrap.style.display = hasMail ? '' : 'none'; if(!hasMail && $('actFilterMine').checked) $('actFilterMine').checked = false; }
 
   // Indicateurs haut de page
   const eff = a => effectiveStatus(a);
@@ -3696,7 +3726,9 @@ function renderActions(){
 
   // Tableau filtré
   const fStatus=$('actFilterStatus').value, fPrio=$('actFilterPriority').value, fResp=$('actFilterResp').value, q=($('actSearch').value||'').toLowerCase();
+  const fMine=$('actFilterMine').checked, myMail=String((cuMe && cuMe.user && cuMe.user.email) || '').toLowerCase();
   const filtered = actions.filter(a=>{
+    if(fMine && String(a.respEmail||'').toLowerCase() !== myMail) return false;
     if(fStatus && eff(a)!==fStatus) return false;
     if(fPrio && a.priority!==fPrio) return false;
     if(fResp && a.resp!==fResp) return false;
@@ -3722,7 +3754,7 @@ function renderActions(){
       <td><span class="badge ${prioCls(a.priority)}">${prioIcon(a.priority)} ${esc(a.priority)}</span></td>
       <td><span class="progress"><span class="progress-fill ${fillCls}" style="width:${pct}%"></span></span> ${pct}%</td>
       <td><span class="badge ${stCls(st)}">${esc(st)}</span></td><td>${esc(a.comment)}</td>
-      <td class="actions-cell no-print"><button class="btn btn-sm btn-remind" title="Envoyer un rappel par e-mail au responsable" onclick="manualRemind('${esc(a.num)}')">📧 Rappel</button> <button class="btn btn-sm btn-edit" onclick="openActionModal('${esc(a.num)}')">Modifier</button> <button class="btn btn-sm btn-del" onclick="deleteAction('${esc(a.num)}')">Supprimer</button></td>
+      <td class="actions-cell no-print"><button class="btn btn-sm btn-remind" title="Envoyer un rappel par e-mail au responsable" onclick="manualRemind('${esc(a.num)}')">📧 Rappel</button> <button class="btn btn-sm btn-edit" onclick="openActionModal('${esc(a.num)}')">Modifier</button> ${paCanDelete(a)?`<button class="btn btn-sm btn-del" onclick="deleteAction('${esc(a.num)}')">Supprimer</button>`:''}</td>
     </tr>`;
   }).join('') : `<tr class="empty-row"><td colspan="12">Aucune action ne correspond aux filtres.</td></tr>`;
 
@@ -3770,6 +3802,8 @@ function openActionModal(num, linkEval, linkItem){
     const pitem = pev && pev.items ? pev.items[linkItem] : null;
     if(pitem) pre = { ev: pev, item: pitem };
   }
+  modalPreuves = a && a.preuves ? a.preuves.slice() : [];
+  paModalCtx = a ? { num: a.num, token: a.token || '', canDel: paCanDelete(a) } : null;
   openModal(a ? ` Modifier ${a.num}` : (pre ? ` Nouvelle action — ${linkEval} · ${pre.item.texteNum} (non-conformité)` : ' Nouvelle action'), [
     {key:'num', label:'N° d\'action', type:'text', value:a?.num||('A'+String(getActions().length+1).padStart(3,'0')), required:true},
     {key:'source', label:'Source', type:'select', options:['Évaluation de conformité (ECR)','Incident','Audit','Analyse de risque','Inspection','Plainte'], value:a?.source||(pre?'Évaluation de conformité (ECR)':'Audit')},
@@ -3784,10 +3818,28 @@ function openActionModal(num, linkEval, linkItem){
     {key:'progress', label:'Avancement (%)', type:'number', value:a?.progress??0},
     {key:'status', label:'Statut', type:'select', options:['À faire','En cours','Terminée','Annulée'], value:a?.status||'À faire'},
     {key:'comment', label:'Commentaires / Suivi', type:'textarea', value:a?.comment||''},
+    {key:'_preuves', label:'Preuves (photos, documents)', type:'preuves', value:a?.preuves||[]},
+    {key:'_journal', label:'Historique de l\'action (statuts, commentaires, preuves)', type:'journal', value:a?.journal||[]},
   ], (vals)=>{
+    vals.preuves = modalPreuves.slice();
     vals.progress = Math.min(100, Math.max(0, +vals.progress||0));
     vals.relanceJours = Math.min(60, Math.max(0, +vals.relanceJours||0));
     vals.respEmail = (vals.respEmail||'').trim();
+    /* champs techniques : jeton d'accès (lien e-mail), créateur, preuves, journal, marqueurs d'envoi */
+    const sess = getSession();
+    if(a){
+      vals.token = a.token || ''; vals.createdBy = a.createdBy || null;
+      vals.journal = (a.journal || []).slice(0, 50);
+      vals.mailSent = a.mailSent || ''; vals.relanceSent = a.relanceSent || '';
+      const by = (sess && (sess.nom || sess.login)) || '—';
+      if(vals.status !== a.status) vals.journal.push({ d: new Date().toISOString(), by: by, txt: 'Statut : ' + (a.status || '—') + ' → ' + vals.status });
+      if((+vals.progress||0) !== (+a.progress||0)) vals.journal.push({ d: new Date().toISOString(), by: by, txt: 'Avancement : ' + (+vals.progress||0) + ' %' });
+      if(vals.comment !== (a.comment || '')) vals.journal.push({ d: new Date().toISOString(), by: by, txt: 'Commentaire mis à jour' });
+    } else {
+      vals.token = genToken();
+      vals.createdBy = sess ? { login: sess.login, nom: sess.nom } : null;
+      vals.journal = [];
+    }
     /* liaison ECR ↔ PA : conservée en édition, posée à la création depuis une exigence */
     if(a){ vals.linkEval = linkEval ?? a.linkEval; vals.linkItem = linkItem ?? a.linkItem; }
     else if(linkEval){ vals.linkEval = linkEval; vals.linkItem = linkItem; }
@@ -3823,7 +3875,63 @@ function openActionModal(num, linkEval, linkItem){
     }
   });
 }
-function deleteAction(num){ if(!confirmAction(`Supprimer l'action ${num} ?`)) return; save(LS.actions, getActions().filter(a=>a.num!==num)); renderActions(); toast(' Action supprimée'); }
+/* ---------- Accès responsable à « son » action (lien e-mail) ---------- */
+function genToken(){ const b = new Uint8Array(13); try{ crypto.getRandomValues(b); }catch(e){ return String(Date.now()) + String(Math.random()).slice(2, 14); }
+  return Array.from(b, x => x.toString(36).padStart(2, '0')).join('').slice(0, 26); }
+/* Suppression d'une action : réservée à son créateur ou au staff (admin/consultant).
+   Le responsable désigné — utilisateur ou pas — ne peut jamais supprimer l'action. */
+function paCanDelete(a){
+  if(isAdmin()) return true;
+  const s = getSession();
+  return !!(a && a.createdBy && a.createdBy.login && s && s.login && String(s.login) === String(a.createdBy.login));
+}
+function deleteAction(num){
+  const a = getActions().find(x => x.num === num);
+  if(a && !paCanDelete(a)){ toast('⛔ Suppression réservée au créateur de l\'action (ou au consultant/administrateur)'); return; }
+  if(!confirmAction(`Supprimer l'action ${num} ?`)) return;
+  save(LS.actions, getActions().filter(x=>x.num!==num)); renderActions(); toast(' Action supprimée');
+}
+let modalPreuves = [];      /* preuves en cours d'édition dans la modale PA */
+let paModalCtx = null;      /* {num, token, canDel} de l'action ouverte dans la modale */
+function paPreuveListHTML(list){
+  if(!list || !list.length) return '<span class="evrc-hint">Aucune preuve jointe pour l\'instant.</span>';
+  return list.map((p, i) => '<div class="pa-preuve">📎 <a href="' + esc(p.url) + '" target="_blank" rel="noopener">' + esc(p.nom) + '</a> <span class="evrc-hint">' + fmtDT(p.date) + (p.by ? ' · ' + esc(p.by) : '') + '</span>' + (paModalCtx && paModalCtx.canDel ? ' <button type="button" class="btn btn-sm" onclick="paPreuveRemove(' + i + ')" title="Détacher la preuve">✖</button>' : '') + '</div>').join('');
+}
+function paPreuvePick(){ const i = $('modalPreuveFile'); if(i) i.click(); }
+function paPreuveFile(input){
+  const f = input.files && input.files[0]; input.value = '';
+  if(!f) return;
+  if(f.size > 2.5 * 1024 * 1024){ toast('⚠️ Preuve trop volumineuse (2,5 Mo max)'); return; }
+  const rd = new FileReader();
+  rd.onload = () => paUploadPreuve(String(rd.result).split(',')[1] || '', f.name);
+  rd.readAsDataURL(f);
+}
+async function paUploadPreuve(b64, filename){
+  if(!paModalCtx){ toast('⚠️ Enregistrez d\'abord l\'action, puis rouvrez-la pour joindre la preuve'); return; }
+  if(!SB_ON || !sbReady || !sbTokens){ toast('⚠️ Dépôt de preuve possible uniquement en version connectée'); return; }
+  const s = getSession(); const author = (s && (s.nom || s.login)) || 'Utilisateur';
+  const list = getActions(); const a = list.find(x => x.num === paModalCtx.num);
+  if(!a){ toast('⚠️ Action introuvable'); return; }
+  if(!a.token){ a.token = genToken(); save(LS.actions, list); try{ await sbFlush(LS.actions, list); }catch(e){} }
+  toast('📤 Dépôt de la preuve « ' + filename + ' » en cours…');
+  try{
+    const r = await fetch(SB_URL + '/functions/v1/verio-action', { method:'POST', headers:{ apikey: SB_ANON, 'Content-Type':'application/json' }, body: JSON.stringify({ action:'preuve_add', token: a.token, filename: filename, b64: b64, author: author }) });
+    const j = await r.json().catch(() => ({}));
+    if(!r.ok || j.error){ toast('⚠️ ' + (j.error || 'Dépôt impossible')); return; }
+    modalPreuves.push(j.preuve);
+    a.preuves = modalPreuves.slice(); save(LS.actions, list);   /* miroir local (la référence cloud fait foi) */
+    const mp = $('modalPreuves'); if(mp) mp.innerHTML = paPreuveListHTML(modalPreuves);
+    toast('✅ Preuve déposée — visible par le créateur de l\'action');
+  }catch(e){ toast('⚠️ Serveur injoignable'); }
+}
+function paPreuveRemove(i){
+  if(!paModalCtx || !paModalCtx.canDel) return;
+  modalPreuves.splice(i, 1);
+  const list = getActions(); const a = list.find(x => x.num === paModalCtx.num);
+  if(a){ a.preuves = modalPreuves.slice(); save(LS.actions, list); }
+  const mp = $('modalPreuves'); if(mp) mp.innerHTML = paPreuveListHTML(modalPreuves);
+  toast('Preuve détachée de l\'action');
+}
 function exportActionsCSV(){
   const rows = getActions().map(a=>[a.num,a.source,a.desc,a.type,a.resp,a.respEmail||'',a.opened,a.deadline,a.relanceJours?a.relanceJours+' jours avant':'',a.priority,a.progress+'%',effectiveStatus(a),a.comment]);
   exportCSV('plan_action_sst.csv', ['N°','Source','Description','Type','Responsable','E-mail responsable','Ouverture','Échéance','Rappel automatique','Priorité','Avancement','Statut','Suivi'], rows);
@@ -4093,7 +4201,10 @@ function buildAction(r){
     priority: normChoice(r.priority, [['haut','Haute'],['moy','Moyenne'],['bas','Basse']], 'Moyenne'),
     progress: clamp(toInt(r.progress), 0, 100),
     status: normChoice(r.status, [['retard','En retard'],['term','Terminée'],['annul','Annulée'],['cours','En cours'],['faire','À faire']], 'À faire'),
-    comment: String(r.comment || '').trim()
+    comment: String(r.comment || '').trim(),
+    token: String(r.token || '') || genToken(),
+    createdBy: (getSession() ? { login: getSession().login, nom: getSession().nom } : null),
+    preuves: [], journal: []
   };
 }
 
@@ -6089,6 +6200,8 @@ function openModal(title, fields, onSave){
     if(f.type==='select') input = `<select name="${f.key}">${f.options.map(o=>{ const ov=(o&&typeof o==='object')?o.v:o, ol=(o&&typeof o==='object')?o.l:o; return `<option value="${esc(ov)}" ${String(ov)===String(f.value)?'selected':''}>${esc(ol)}</option>`; }).join('')}</select>`;
     else if(f.type==='checks') input = `<div class="adm-texts modal-checks">${f.options.map(o=>`<label><input type="checkbox" name="${f.key}" value="${esc(o)}" ${(f.value||[]).some(v=>norm(String(v))===norm(String(o)))?'checked':''}> <span>${esc(o)}</span></label>`).join('')}</div>`;
     else if(f.type==='textarea') input = `<textarea name="${f.key}" rows="2">${esc(f.value||'')}</textarea>`;
+    else if(f.type==='journal'){ input = `<div class="pa-journal">${(f.value||[]).slice(-20).reverse().map(e=>`<div>• <span style="color:#57707a">${fmtDT(e.d)} — ${esc(e.by)} :</span> ${esc(e.txt)}</div>`).join('') || '<span class="evrc-hint">Aucune évolution enregistrée pour l\'instant.</span>'}</div>`; }
+    else if(f.type==='preuves'){ input = `${paModalCtx?'<button type="button" class="btn btn-sm btn-outline" style="margin-bottom:6px" onclick="paPreuvePick()">📎 Joindre une preuve</button>':'<p class="evrc-hint">Enregistrez l\'action puis rouvrez-la pour joindre des preuves.</p>'}<div id="modalPreuves">${paPreuveListHTML(f.value||[])}</div><input type="file" id="modalPreuveFile" style="display:none" onchange="paPreuveFile(this)"><p class="evrc-hint">Photos, documents (2,5 Mo max par fichier) — déposées sur la plateforme et visibles par le créateur de l\'action.</p>`; }
     else input = `<input type="${f.type}" name="${f.key}" value="${esc(f.value??'')}" ${f.required?'required':''}>`;
     return `<div class="form-field${full}"><label>${esc(f.label)}${f.required?' *':''}</label>${input}</div>`;
   }).join('');
@@ -7568,7 +7681,128 @@ clpInit();
   init(false);
   if(sbReady){ sbPoll(); sbMailStatus(); }
 })();
+
+/* ================= ACCÈS PUBLIC À UNE ACTION (« Accéder à l'action » dans l'e-mail) =================
+   Lien secret propre à l'action (#action=jeton) : sans compte, le responsable peut mettre à jour
+   le statut (en cours / réalisée), commenter et joindre des preuves — écrit directement dans le plan
+   du compte concerné. Responsable UTILISATEUR : lien court (#action=N°) → connexion puis ouverture
+   directe de l'action dans son espace. */
+let paPubData = null, paPubFiles = [];
+function paHashAction(){ const m = location.hash.match(/^#action=([A-Za-z0-9_-]+)$/); return m ? m[1] : null; }
+function paPublicBoot(){
+  const v = paHashAction();
+  if(!v) return;
+  if(v.length >= 16){ try{ $('loginOverlay').style.display = 'none'; }catch(e){} paPublicOpen(v); }
+}
+function paCheckDeep(){
+  const v = paHashAction();
+  if(!v || v.length >= 16 || !getSession()) return;
+  try{ history.replaceState(null, '', location.pathname + location.search); }catch(e){}
+  switchTab('actions');
+  setTimeout(() => openActionModal(v), 250);
+}
+function paPublicOpen(token){
+  let d = document.getElementById('paPublicOverlay');
+  if(d) d.remove();
+  d = document.createElement('div');
+  d.id = 'paPublicOverlay';
+  d.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.66);z-index:600;display:flex;align-items:flex-start;justify-content:center;padding:24px 12px;overflow:auto';
+  d.innerHTML = '<div class="modal modal-lg" style="max-width:660px;margin:auto" id="paPublicCard"><h3>🔗 Accès à l\'action</h3><p class="import-info">Chargement de l\'action…</p></div>';
+  d.addEventListener('click', e => { if(e.target.id === 'paPublicOverlay'){ d.remove(); try{ $('loginOverlay').style.display = ''; }catch(err){} } });
+  document.body.appendChild(d);
+  fetch(SB_URL + '/functions/v1/verio-action', { method:'POST', headers:{ apikey: SB_ANON, 'Content-Type':'application/json' }, body: JSON.stringify({ action:'action_get', token: token }) })
+    .then(r => r.json()).then(j => { j && j.ok ? paPublicRender(j, token) : paPublicError(j && j.error); })
+    .catch(() => paPublicError('Serveur injoignable — vérifiez votre connexion.'));
+}
+function paPublicClose(){
+  const d = document.getElementById('paPublicOverlay'); if(d) d.remove();
+  try{ $('loginOverlay').style.display = ''; }catch(e){}
+}
+function paPublicError(msg){
+  const c = document.getElementById('paPublicCard');
+  if(c) c.innerHTML = '<h3>🔗 Accès à l\'action</h3><p class="pa-pub-banner" style="border-color:#c65555;background:#fdeeee">⚠️ ' + esc(msg || 'Lien invalide.') + '</p><button class="btn btn-outline" onclick="paPublicClose()">Fermer</button>';
+}
+function paPublicRender(j, token){
+  paPubData = j; paPubFiles = [];
+  const a = j.action;
+  const base = location.origin + location.pathname;
+  const card = document.getElementById('paPublicCard');
+  card.innerHTML = `
+    <h3>🔗 Action ${esc(a.num)} — ${esc(j.client)}</h3>
+    ${j.isUser ? `<div class="pa-pub-banner">👤 <strong>Cette action vous est assignée et vous disposez d'un compte utilisateur</strong> (${esc(a.respEmail)}). <a href="${esc(base + '#action=' + encodeURIComponent(a.num))}"><strong>Connectez-vous à votre espace</strong></a> pour suivre toutes vos actions — ou mettez à jour l'action directement ci-dessous.</div>` : ''}
+    <table style="width:100%;border-collapse:collapse;background:#f6f9f8;border:1px solid #d6e4e2;margin:8px 0">
+      <tr><td style="padding:6px 10px;color:#57707a">Description</td><td style="padding:6px 10px"><strong>${esc(a.desc)}</strong></td></tr>
+      <tr><td style="padding:6px 10px;color:#57707a">Échéance</td><td style="padding:6px 10px"><strong>${a.deadline ? esc(fmtDate(a.deadline)) : '—'}</strong> · Priorité ${esc(a.priority)}</td></tr>
+      <tr><td style="padding:6px 10px;color:#57707a">Statut actuel</td><td style="padding:6px 10px"><strong>${esc(a.status)}</strong> · Avancement ${a.progress || 0} %</td></tr>
+      <tr><td style="padding:6px 10px;color:#57707a">Responsable</td><td style="padding:6px 10px">${esc(a.resp)} — <span style="font-size:.8rem">${esc(a.respEmail)}</span></td></tr>
+      ${a.comment ? `<tr><td style="padding:6px 10px;color:#57707a">Suivi</td><td style="padding:6px 10px;font-size:.85rem">${esc(a.comment)}</td></tr>` : ''}
+    </table>
+    <div class="form-field"><label>Mettre à jour le statut</label>
+      <select id="paPubStatus">
+        <option value="">— inchangé —</option>
+        <option value="À faire" ${a.status === 'À faire' ? 'selected' : ''}>À faire</option>
+        <option value="En cours" ${a.status === 'En cours' ? 'selected' : ''}>En cours</option>
+        <option value="Terminée" ${a.status === 'Terminée' ? 'selected' : ''}>Terminée (réalisée)</option>
+      </select></div>
+    <div class="form-field"><label>Avancement (%) — facultatif</label><input type="number" id="paPubProgress" min="0" max="100" placeholder="${a.progress || 0}"></div>
+    <div class="form-field"><label>Votre nom</label><input type="text" id="paPubAuthor" value="${esc(a.resp)}"></div>
+    <div class="form-field"><label>Commentaire</label><textarea id="paPubComment" rows="2" placeholder="Information, avancement, difficulté…"></textarea></div>
+    <div class="form-field"><label>Preuves (photos, documents — 2,5 Mo max par fichier)</label>
+      <button type="button" class="btn btn-sm btn-outline" onclick="document.getElementById('paPubFile').click()">📎 Joindre une preuve</button>
+      <input type="file" id="paPubFile" style="display:none" onchange="paPubPick(this)">
+      <div id="paPubFiles" style="margin-top:4px"></div></div>
+    ${(a.preuves && a.preuves.length) ? `<div class="form-field"><label>Preuves déjà jointes</label>${a.preuves.map(p => '<div class="pa-preuve">📎 <a href="' + esc(p.url) + '" target="_blank" rel="noopener">' + esc(p.nom) + '</a> <span class="evrc-hint">' + fmtDT(p.date) + '</span></div>').join('')}</div>` : ''}
+    ${(a.journal && a.journal.length) ? `<div class="form-field"><label>Dernières évolutions</label><div class="pa-journal">${a.journal.slice(0, 10).map(e => '<div>• <span style="color:#57707a">' + fmtDT(e.d) + ' — ' + esc(e.by) + ' :</span> ' + esc(e.txt) + '</div>').join('')}</div></div>` : ''}
+    <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
+      <button class="btn btn-primary" onclick="paPubSave('${esc(token)}')">💾 Enregistrer les mises à jour</button>
+      <button class="btn btn-outline" onclick="paPublicClose()">Fermer</button>
+    </div>
+    <p class="evrc-hint" style="margin-top:10px">Les mises à jour sont enregistrées <strong>immédiatement sur l'espace du compte</strong> (${esc(j.client)}) — le créateur de l'action les voit à sa prochaine synchronisation. La suppression de l'action reste réservée à son créateur.</p>`;
+}
+function paPubPick(input){
+  const f = input.files && input.files[0]; input.value = '';
+  if(!f) return;
+  if(f.size > 2.5 * 1024 * 1024){ toast('⚠️ Preuve trop volumineuse (2,5 Mo max)'); return; }
+  const rd = new FileReader();
+  rd.onload = () => { paPubFiles.push({ b64: String(rd.result).split(',')[1] || '', nom: f.name }); paPubRefresh(); };
+  rd.readAsDataURL(f);
+}
+function paPubRefresh(){
+  const z = document.getElementById('paPubFiles');
+  if(z) z.innerHTML = paPubFiles.map((f, i) => '<div class="pa-preuve">📎 ' + esc(f.nom) + ' <button type="button" class="btn btn-sm" onclick="paPubFiles.splice(' + i + ',1);paPubRefresh()">✖</button></div>').join('');
+}
+async function paPubSave(token){
+  const btn = document.querySelector('#paPublicCard .btn-primary');
+  if(btn) btn.disabled = true;
+  try{
+    let any = false;
+    const status = document.getElementById('paPubStatus').value;
+    const progress = String(document.getElementById('paPubProgress').value || '').trim();
+    const author = String(document.getElementById('paPubAuthor').value || '').trim();
+    const comment = String(document.getElementById('paPubComment').value || '').trim();
+    if(status || progress !== '' || comment){
+      const r = await fetch(SB_URL + '/functions/v1/verio-action', { method:'POST', headers:{ apikey: SB_ANON, 'Content-Type':'application/json' }, body: JSON.stringify({ action:'action_update', token: token, status: status, progress: progress, comment: comment, author: author }) });
+      const j = await r.json().catch(() => ({}));
+      if(!r.ok || j.error){ toast('⚠️ ' + (j.error || 'Enregistrement impossible')); if(btn) btn.disabled = false; return; }
+      any = true;
+    }
+    for(const f of paPubFiles){
+      const r = await fetch(SB_URL + '/functions/v1/verio-action', { method:'POST', headers:{ apikey: SB_ANON, 'Content-Type':'application/json' }, body: JSON.stringify({ action:'preuve_add', token: token, filename: f.nom, b64: f.b64, author: author }) });
+      const j = await r.json().catch(() => ({}));
+      if(!r.ok || j.error){ toast('⚠️ Preuve « ' + f.nom + ' » : ' + (j.error || 'dépôt impossible')); }
+      else any = true;
+    }
+    if(!any){ toast('ℹ️ Aucune modification à enregistrer'); if(btn) btn.disabled = false; return; }
+    toast('✅ Mise à jour enregistrée sur l\'espace ' + (paPubData ? paPubData.client : 'du client'));
+    paPubFiles = [];
+    await new Promise(r2 => setTimeout(r2, 500));
+    paPublicOpen(token); /* rechargement de la vue */
+  }catch(e){ toast('⚠️ Serveur injoignable'); }
+  if(btn) btn.disabled = false;
+}
+paPublicBoot();
+paCheckDeep();
 </script>
-<!-- script de télémétrie tiers retiré (sans objet hors ligne) --><script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a65ee521091b0ca5',t:'MTc5NjU5NzkwMw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a65ee521091b0ca5',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-</body>
+<!-- script de télémétrie tiers retiré (sans objet hors ligne) --><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a65f1d1c5922fdd3',t:'MTc5NjYwMDE5Ng=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a65f1d1c5922fdd3',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
